@@ -65,8 +65,7 @@ class Stmt:
         # a dynarray literal is written item by item into `dst`, and a
         # complex `dst` is evaluated once, before the items. if the items or
         # the target contain calls (which can revert or have side effects),
-        # stage the items first so that the value is still evaluated before
-        # the target.
+        # stage the items that must still be evaluated before the target.
         has_call = any(x.contains_self_call or x.contains_risky_call for x in (src, dst))
         stage_literal = (
             isinstance(src.typ, DArrayT)
@@ -122,28 +121,44 @@ class Stmt:
             is_ptr = node.location is not None and isinstance(node.value, int)
             return is_ptr and len(node.referenced_variables) > 0
 
-        # an item is staged if it has a call, or if a call after it (in a
-        # later item or in the target) could change what it reads. a
-        # variable is staged only if something after it can write to it.
+        def can_write(node, var):
+            # same check as for the target of an augmented assignment
+            return var in node.variable_writes or (
+                var.is_state_variable() and node.contains_writeable_call
+            )
+
         staged = []
-        call_after = has_call(dst)
-        writes_after = set(dst.variable_writes)
-        writeable_call_after = dst.contains_writeable_call
-        for i in reversed(range(len(leaves))):
-            node = leaves[i]
-            call_after = call_after or has_call(node)
-            if is_constant(node):
-                pass
-            elif is_variable(node):
-                # same check as for the target of an augmented assignment
-                for var in node.referenced_variables:
-                    if var in writes_after or (var.is_state_variable() and writeable_call_after):
+        # (the writes of `dst` itself are the assignment; those of its args
+        # are side effects, e.g. a `pop()` in the index.)
+        target_is_fixed = (
+            not has_call(dst)
+            and not any(x.variable_writes for x in dst.args)
+            and not any(can_write(src, var) for var in dst.referenced_variables)
+        )
+        if target_is_fixed:
+            # nothing in the literal can change the target, so evaluating it
+            # before the items is the same as evaluating it after the first
+            # item, as each item did before. only the first item is staged,
+            # if it can revert or have side effects.
+            if leaves and not (is_constant(leaves[0]) or is_variable(leaves[0])):
+                staged.append(0)
+        else:
+            # an item is staged if it has a call, or if a call after it (in
+            # a later item or in the target) could change what it reads. a
+            # variable is staged only if something after it can write to it.
+            call_after = has_call(dst)
+            after = [dst]
+            for i in reversed(range(len(leaves))):
+                node = leaves[i]
+                call_after = call_after or has_call(node)
+                if is_constant(node):
+                    pass
+                elif is_variable(node):
+                    if any(can_write(x, var) for x in after for var in node.referenced_variables):
                         staged.append(i)
-                        break
-            elif call_after:
-                staged.append(i)
-            writes_after |= node.variable_writes
-            writeable_call_after = writeable_call_after or node.contains_writeable_call
+                elif call_after:
+                    staged.append(i)
+                after.append(node)
 
         # allocate the large temporaries after the small ones, so that the
         # memory used by the small ones does not depend on the large ones.

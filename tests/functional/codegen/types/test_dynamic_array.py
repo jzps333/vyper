@@ -3704,7 +3704,7 @@ rows: DynArray[uint256, 2][3]
 
 @external
 def foo(i: uint256, x: uint256):
-    self.rows[i] = [1, self.check(x)]
+    self.rows[i] = [self.check(x), 1]
     """,
     # memory target, out of bounds index
     """
@@ -3880,8 +3880,12 @@ large_capacity_literal = [
     # large storage items before a call that does not write them
     ("self.rows[i] = [self.big, self.big, [self.val()]]", [[1, 2], [1, 2], [7]]),
     ("self.rows[self.ix(i)] = [self.big, self.big, [self.v]]", [[1, 2], [1, 2], [7]]),
+    ("self.rows[i] = [self.bigs[0], self.bigs[1], [self.val()]]", [[1, 2], [3], [7]]),
     # large storage item before a call that writes it
     ("self.rows[i] = [self.big, [self.push()]]", [[1, 2], [7]]),
+    # large storage items before a call that writes them
+    ("self.rows[i] = [self.big, self.big, [self.push()]]", [[1, 2], [1, 2], [7]]),
+    ("self.drows[i] = [self.big, self.big, [self.push()]]", [[1, 2], [1, 2], [7]]),
 ]
 
 
@@ -3896,7 +3900,9 @@ def test_dynarray_literal_staging_with_large_capacity(
         pytest.skip("checks the legacy pipeline")
     code = f"""
 rows: HashMap[uint256, DynArray[DynArray[uint256, 1000000], 3]]
+drows: DynArray[DynArray[DynArray[uint256, 1000000], 3], 6]
 big: DynArray[uint256, 1000000]
+bigs: DynArray[DynArray[uint256, 1000000], 2]
 v: uint256
 
 @internal
@@ -3916,11 +3922,18 @@ def ix(i: uint256) -> uint256:
 def setup():
     self.v = 7
     self.big = [1, 2]
+    self.bigs = [[1, 2], [3]]
+    self.drows = [[], [], [], [], [], []]
 
 @external
 @view
 def get(i: uint256) -> DynArray[DynArray[uint256, 1000000], 3]:
     return self.rows[i]
+
+@external
+@view
+def get_d(i: uint256) -> DynArray[DynArray[uint256, 1000000], 3]:
+    return self.drows[i]
 
 @external
 def foo(i: uint256):
@@ -3930,7 +3943,8 @@ def foo(i: uint256):
     c = get_contract(code)
     c.setup()
     c.foo(5, gas=300_000)
-    assert c.get(5) == expected
+    get = c.get_d if stmt.startswith("self.drows") else c.get
+    assert get(5) == expected
 
 
 def test_zero_length_dynarray_return_arg(get_contract):
