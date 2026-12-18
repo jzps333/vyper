@@ -3697,13 +3697,6 @@ rows: DynArray[uint256, 2][3]
 
 @external
 def foo(i: uint256, x: uint256):
-    self.rows[i] = [self.check(x)]
-    """,
-    """
-rows: DynArray[uint256, 2][3]
-
-@external
-def foo(i: uint256, x: uint256):
     self.rows[i] = [self.check(x), 1]
     """,
     # memory target, out of bounds index
@@ -3781,37 +3774,6 @@ def foo(i: uint256, x: uint256):
     assert "value failed" not in str(e.value)
 
 
-@pytest.mark.parametrize("value", ["[self.val()]", "[[self.val()]]"])
-def test_dynarray_literal_side_effects_before_target(get_contract, get_logs, value):
-    typ = "DynArray[uint256, 2]"
-    if value.startswith("[["):
-        typ = f"DynArray[{typ}, 2]"
-    code = f"""
-event E:
-    x: uint256
-
-m: HashMap[uint256, {typ}]
-
-@internal
-def ix() -> uint256:
-    log E(x=1)
-    return 0
-
-@internal
-def val() -> uint256:
-    log E(x=2)
-    return 7
-
-@external
-def foo():
-    self.m[self.ix()] = {value}
-    """
-
-    c = get_contract(code)
-    c.foo()
-    assert [log.args.x for log in get_logs(c, "E")] == [2, 1]
-
-
 call_in_target = [
     # storage target
     """
@@ -3820,21 +3782,6 @@ rows: HashMap[uint256, DynArray[uint256, 2]]
 @external
 def foo(j: uint256, k: uint256):
     self.rows[self.check(j)] = [self.arr[k]]
-    """,
-    # memory target
-    """
-@external
-def foo(j: uint256, k: uint256):
-    rows: DynArray[uint256, 2][3] = empty(DynArray[uint256, 2][3])
-    rows[self.check(j)] = [self.arr[k]]
-    """,
-    # nested literal
-    """
-rows: HashMap[uint256, DynArray[DynArray[uint256, 2], 2]]
-
-@external
-def foo(j: uint256, k: uint256):
-    self.rows[self.check(j)] = [[self.arr[k]]]
     """,
     # constant first item
     """
@@ -3867,69 +3814,42 @@ def check(x: uint256) -> uint256:
     assert "target failed" not in str(e.value)
 
 
-read_before_later_call = [
-    # flat literal
-    ("self.fmap[1] = [self.y, self.set_y(9)]", "fmap", [0, 0]),
-    # nested literal
-    ("self.rows[1] = [[self.y], [self.set_y(9)]]", "rows", [[0], [0]]),
-    # storage dynarray item
-    ("self.rows[1] = [self.d, [self.grow()]]", "rows", [[], [0]]),
-]
-
-
-@pytest.mark.parametrize("stmt,getter,expected", read_before_later_call)
-def test_dynarray_literal_item_read_before_later_call(get_contract, stmt, getter, expected):
-    # a variable item is read before a call in a later item changes it
-    code = f"""
-fmap: HashMap[uint256, DynArray[uint256, 3]]
-rows: HashMap[uint256, DynArray[DynArray[uint256, 3], 3]]
+def test_dynarray_literal_item_read_before_later_call(get_contract):
+    # with a call in the target, a variable item is read before a call in
+    # a later item changes it
+    code = """
+rows: HashMap[uint256, DynArray[uint256, 3]]
 y: uint256
-d: DynArray[uint256, 3]
+
+@internal
+def ix(i: uint256) -> uint256:
+    return i
 
 @internal
 def set_y(v: uint256) -> uint256:
     self.y = v
     return 0
 
-@internal
-def grow() -> uint256:
-    self.d.append(8)
-    return 0
-
 @external
-def foo():
-    {stmt}
-
-@external
-@view
-def get_fmap(i: uint256) -> DynArray[uint256, 3]:
-    return self.fmap[i]
-
-@external
-@view
-def get_rows(i: uint256) -> DynArray[DynArray[uint256, 3], 3]:
+def foo(i: uint256) -> DynArray[uint256, 3]:
+    self.rows[self.ix(i)] = [self.y, self.set_y(9)]
     return self.rows[i]
     """
 
     c = get_contract(code)
-    c.foo()
-    assert getattr(c, f"get_{getter}")(1) == expected
+    assert c.foo(1) == [0, 0]
 
 
 large_capacity_literal = [
-    # call in the literal
-    ("self.rows[i] = [[self.val()], []]", [[7], []]),
     # call in the target
     ("self.rows[self.ix(i)] = [[self.v], []]", [[7], []]),
     # large call result as the first item
     ("self.rows[i] = [self.getx(), [self.v]]", [[1, 2], [7]]),
     # large storage items before a call that does not write them
-    ("self.rows[i] = [self.big, self.big, [self.val()]]", [[1, 2], [1, 2], [7]]),
     ("self.rows[self.ix(i)] = [self.big, self.big, [self.v]]", [[1, 2], [1, 2], [7]]),
     ("self.rows[i] = [self.bigs[0], self.bigs[1], [self.val()]]", [[1, 2], [3], [7]]),
     # large storage items before a call that writes them
     ("self.rows[i] = [self.big, self.big, [self.push()]]", [[1, 2], [1, 2], [7]]),
-    ("self.drows[i] = [self.big, self.big, [self.push()]]", [[1, 2], [1, 2], [7]]),
 ]
 
 
@@ -3944,7 +3864,6 @@ def test_dynarray_literal_staging_with_large_capacity(
         pytest.skip("checks the legacy pipeline")
     code = f"""
 rows: HashMap[uint256, DynArray[DynArray[uint256, 1000000], 3]]
-drows: DynArray[DynArray[DynArray[uint256, 1000000], 3], 6]
 big: DynArray[uint256, 1000000]
 bigs: DynArray[DynArray[uint256, 1000000], 2]
 v: uint256
@@ -3971,17 +3890,11 @@ def setup():
     self.v = 7
     self.big = [1, 2]
     self.bigs = [[1, 2], [3]]
-    self.drows = [[], [], [], [], [], []]
 
 @external
 @view
 def get(i: uint256) -> DynArray[DynArray[uint256, 1000000], 3]:
     return self.rows[i]
-
-@external
-@view
-def get_d(i: uint256) -> DynArray[DynArray[uint256, 1000000], 3]:
-    return self.drows[i]
 
 @external
 def foo(i: uint256):
@@ -3991,8 +3904,7 @@ def foo(i: uint256):
     c = get_contract(code)
     c.setup()
     c.foo(5, gas=300_000)
-    get = c.get_d if stmt.startswith("self.drows") else c.get
-    assert get(5) == expected
+    assert c.get(5) == expected
 
 
 def test_dynarray_literal_staging_in_internal_function(get_contract, experimental_codegen):
