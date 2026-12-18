@@ -86,7 +86,10 @@ class Stmt:
             # stage the items, not the whole literal: a buffer of the
             # literal's type would be sized by the target's capacities.
             # items that nothing after them can change stay in place.
-            src = self._stage_literal_items(src, dst, ret)
+            src, first = self._stage_literal_items(src, dst, ret)
+            if first is not None:
+                ret.append(first.resolve(make_setter(dst, src)))
+                return IRnode.from_list(ret)
 
         ret.append(make_setter(dst, src))
         return IRnode.from_list(ret)
@@ -94,7 +97,8 @@ class Stmt:
     def _stage_literal_items(self, src, dst, ret):
         # copy the items of a (possibly nested) literal into temporaries
         # (appended to `ret` in source order), and return the literal
-        # rebuilt from them.
+        # rebuilt from them, plus the `with` builder of the first item if it
+        # is evaluated before the target without a copy (else None).
         leaves = []
 
         def collect(node):
@@ -128,20 +132,25 @@ class Stmt:
             )
 
         staged = []
+        tmps = {}
+        first = None
         # (the writes of `dst` itself are the assignment; those of its args
-        # are side effects, e.g. a `pop()` in the index.)
-        target_is_fixed = (
-            not has_call(dst)
-            and not any(x.variable_writes for x in dst.args)
-            and not any(can_write(src, var) for var in dst.referenced_variables)
-        )
+        # are side effects, e.g. a `pop()` in the index. a literal that can
+        # write a variable the target reads took the overlap path already.)
+        target_is_fixed = not has_call(dst) and not any(x.variable_writes for x in dst.args)
         if target_is_fixed:
-            # nothing in the literal can change the target, so evaluating it
-            # before the items is the same as evaluating it after the first
-            # item, as each item did before. only the first item is staged,
-            # if it can revert or have side effects.
-            if leaves and not (is_constant(leaves[0]) or is_variable(leaves[0])):
-                staged.append(0)
+            # evaluating the target has no side effects and nothing in the
+            # literal can change it, so the only order that matters is that
+            # of the first word or pointer written (the first leaf of the
+            # first item, unless it is in a static array or struct literal):
+            # it came before the target. evaluate it first, without a copy.
+            node = src
+            while node.value == "multi" and isinstance(node.typ, DArrayT) and node.args:
+                node = node.args[0]
+            if node.value == "multi" or is_constant(node) or is_variable(node):
+                return src, None
+            with node.cache_when_complex("darray_item") as (first, node):
+                tmps[0] = node
         else:
             # an item is staged if it has a call, or if a call after it (in
             # a later item or in the target) could change what it reads. a
@@ -162,13 +171,11 @@ class Stmt:
 
         # allocate the large temporaries after the small ones, so that the
         # memory used by the small ones does not depend on the large ones.
-        tmps = {}
         for i in sorted(staged, key=lambda i: leaves[i].typ.memory_bytes_required):
             tmps[i] = self.context.new_internal_variable(leaves[i].typ)
 
-        for i, node in enumerate(leaves):
-            if i in tmps:
-                ret.append(make_setter(tmps[i], node))
+        for i in sorted(staged):
+            ret.append(make_setter(tmps[i], leaves[i]))
 
         counter = iter(range(len(leaves)))
 
@@ -179,7 +186,7 @@ class Stmt:
             i = next(counter)
             return tmps.get(i, node)
 
-        return rebuild(src)
+        return rebuild(src), first
 
     def parse_If(self):
         with self.context.block_scope():

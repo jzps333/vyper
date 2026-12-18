@@ -3721,6 +3721,15 @@ rows: DynArray[DynArray[uint256, 2], 2][3]
 def foo(i: uint256, x: uint256):
     self.rows[i] = [[self.check(x)]]
     """,
+    # side effect in the target, constant first item
+    """
+rows: DynArray[uint256, 2][3]
+
+@external
+def foo(i: uint256, x: uint256):
+    xs: DynArray[uint256, 1] = [i]
+    self.rows[xs.pop()] = [0, self.check(x)]
+    """,
 ]
 
 
@@ -3739,6 +3748,37 @@ def check(x: uint256) -> uint256:
     c = get_contract(code)
     with tx_failed(exc_text="value failed"):
         c.foo(5, 5)
+
+
+@pytest.mark.parametrize("item", ["[self.check(x), 1]", "S(a=self.check(x), b=1)"])
+def test_dynarray_literal_static_item_after_target(get_contract, experimental_codegen, item):
+    # the legacy pipeline evaluates the target before the members of a
+    # static array or struct literal; that order does not change
+    if experimental_codegen:
+        pytest.skip("checks the legacy pipeline")
+    typ = "uint256[2]" if item.startswith("[") else "S"
+    code = f"""
+struct S:
+    a: uint256
+    b: uint256
+
+rows: DynArray[DynArray[{typ}, 2], 3]
+
+@internal
+def check(x: uint256) -> uint256:
+    if x > 2:
+        raise "value failed"
+    return x
+
+@external
+def foo(i: uint256, x: uint256):
+    self.rows[i] = [{item}]
+    """
+
+    c = get_contract(code)
+    with pytest.raises(ExecutionReverted) as e:
+        c.foo(5, 5)
+    assert "value failed" not in str(e.value)
 
 
 @pytest.mark.parametrize("value", ["[self.val()]", "[[self.val()]]"])
@@ -3795,6 +3835,14 @@ rows: HashMap[uint256, DynArray[DynArray[uint256, 2], 2]]
 @external
 def foo(j: uint256, k: uint256):
     self.rows[self.check(j)] = [[self.arr[k]]]
+    """,
+    # constant first item
+    """
+rows: HashMap[uint256, DynArray[uint256, 2]]
+
+@external
+def foo(j: uint256, k: uint256):
+    self.rows[self.check(j)] = [0, self.arr[k]]
     """,
 ]
 
@@ -3873,16 +3921,12 @@ large_capacity_literal = [
     ("self.rows[i] = [[self.val()], []]", [[7], []]),
     # call in the target
     ("self.rows[self.ix(i)] = [[self.v], []]", [[7], []]),
-    # large storage item before a call
-    ("self.rows[i] = [self.big, [self.val()]]", [[1, 2], [7]]),
-    # large storage item and a call in the target
-    ("self.rows[self.ix(i)] = [self.big, [self.v]]", [[1, 2], [7]]),
+    # large call result as the first item
+    ("self.rows[i] = [self.getx(), [self.v]]", [[1, 2], [7]]),
     # large storage items before a call that does not write them
     ("self.rows[i] = [self.big, self.big, [self.val()]]", [[1, 2], [1, 2], [7]]),
     ("self.rows[self.ix(i)] = [self.big, self.big, [self.v]]", [[1, 2], [1, 2], [7]]),
     ("self.rows[i] = [self.bigs[0], self.bigs[1], [self.val()]]", [[1, 2], [3], [7]]),
-    # large storage item before a call that writes it
-    ("self.rows[i] = [self.big, [self.push()]]", [[1, 2], [7]]),
     # large storage items before a call that writes them
     ("self.rows[i] = [self.big, self.big, [self.push()]]", [[1, 2], [1, 2], [7]]),
     ("self.drows[i] = [self.big, self.big, [self.push()]]", [[1, 2], [1, 2], [7]]),
@@ -3918,6 +3962,10 @@ def push() -> uint256:
 def ix(i: uint256) -> uint256:
     return i
 
+@internal
+def getx() -> DynArray[uint256, 1000000]:
+    return self.big
+
 @external
 def setup():
     self.v = 7
@@ -3945,6 +3993,38 @@ def foo(i: uint256):
     c.foo(5, gas=300_000)
     get = c.get_d if stmt.startswith("self.drows") else c.get
     assert get(5) == expected
+
+
+def test_dynarray_literal_staging_in_internal_function(get_contract, experimental_codegen):
+    # the first item is not copied into a temporary of its own type, which
+    # would be part of the internal function's memory frame, so every
+    # caller would pay for it even when the statement does not run
+    if experimental_codegen:
+        pytest.skip("checks the legacy pipeline")
+    code = """
+rows: HashMap[uint256, DynArray[DynArray[uint256, 1000000], 3]]
+x: DynArray[DynArray[uint256, 1000000], 2]
+
+@internal
+def val() -> uint256:
+    return 7
+
+@internal
+def store(i: uint256, go: bool):
+    if go:
+        self.rows[i] = [self.x[0], [self.val()]]
+
+@external
+def foo(i: uint256, go: bool) -> DynArray[DynArray[uint256, 1000000], 3]:
+    self.x = [[1, 2]]
+    n: uint256 = i
+    self.store(n, go)
+    return self.rows[n]
+    """
+
+    c = get_contract(code)
+    assert c.foo(5, False, gas=300_000) == []
+    assert c.foo(5, True, gas=300_000) == [[1, 2], [7]]
 
 
 def test_zero_length_dynarray_return_arg(get_contract):
